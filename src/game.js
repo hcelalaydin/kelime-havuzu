@@ -35,7 +35,10 @@ function normalizeAvatar(avatar) {
 const LIMITS = {
   players: 32,
   rooms: 100,
-  reconnectMs: 120000,
+  // A closed screen or tab never costs a seat in a running game. Only empty lobby seats expire.
+  idleSeatMs: 600000,
+  abandonedRoomMs: 7200000,
+  autoResumeMs: 30000,
   roomTtlMs: 21600000,
   reviewMs: 5000,
 };
@@ -88,8 +91,12 @@ class GameStore {
   connected(room, team) {
     return room.players.filter((p) => p.connected && (!team || p.team === team));
   }
+  /** Seats count even while a phone is locked: the person is usually still at the table. */
   enough(room) {
-    return this.connected(room, 'red').length >= 2 && this.connected(room, 'blue').length >= 2;
+    return ['red', 'blue'].every((team) => room.players.filter((p) => p.team === team).length >= 2);
+  }
+  narratorConnected(room) {
+    return !!this.player(room, room.game?.describerId)?.connected;
   }
   touch(room) {
     room.version++;
@@ -113,7 +120,18 @@ class GameStore {
       },
     };
   }
+  /** Drop the longest-abandoned room so forgotten rooms cannot block new ones. */
+  evictAbandoned() {
+    const lastSeen = (room) => Math.max(...room.players.map((p) => p.disconnectedAt ?? 0));
+    const [oldest] = [...this.rooms.values()]
+      .filter(
+        (room) => !this.connected(room).length && this.now() - lastSeen(room) >= LIMITS.idleSeatMs,
+      )
+      .sort((a, b) => lastSeen(a) - lastSeen(b));
+    if (oldest) this.rooms.delete(oldest.code);
+  }
   create({ nickname, avatar } = {}) {
+    if (this.rooms.size >= LIMITS.rooms) this.evictAbandoned();
     requireThat(
       this.rooms.size < LIMITS.rooms,
       'Şu an çok fazla oda var. Biraz sonra tekrar dene.',
@@ -128,6 +146,7 @@ class GameStore {
     const room = {
       code,
       adminId: player.id,
+      hostId: null, // Set while a stand-in runs the room for a disconnected admin.
       players: [player],
       settings: { wordsPerPlayer: 5, turnDuration: 60 },
       wordsVersion: 1,
@@ -144,21 +163,20 @@ class GameStore {
     requireThat(typeof roomCode === 'string', 'Oda kodunu yaz.');
     const room = this.rooms.get(roomCode.trim().toUpperCase());
     requireThat(room, 'Oda bulunamadı veya süresi doldu.', 'ROOM_GONE');
-    requireThat(
-      room.status === 'lobby',
-      'Oyun başladı. Yeni oyuncular sonraki oyunda katılabilir.',
-    );
     requireThat(room.players.length < LIMITS.players, `Oda en fazla ${LIMITS.players} kişi alır.`);
     requireThat(['red', 'blue'].includes(team), 'Bir takım seç.');
     const result = this.makePlayer(nickname, team, avatar);
+    const namesake = room.players.find(
+      (p) => p.nickname.toLocaleLowerCase('tr') === result.player.nickname.toLocaleLowerCase('tr'),
+    );
     requireThat(
-      !room.players.some(
-        (p) =>
-          p.nickname.toLocaleLowerCase('tr') === result.player.nickname.toLocaleLowerCase('tr'),
-      ),
-      'Bu takma ad kullanılıyor. Başka bir ad seç.',
+      !namesake,
+      namesake?.connected === false
+        ? 'Bu takma ad kullanılıyor ama bağlantısı kopuk. Oyunu ilk açtığın tarayıcıdan dön veya başka bir adla katıl.'
+        : 'Bu takma ad kullanılıyor. Başka bir ad seç.',
     );
     room.players.push(result.player);
+    this.arrive(room, result.player);
     this.touch(room);
     return { room, ...result };
   }
@@ -174,9 +192,40 @@ class GameStore {
     requireThat(player, 'Oturumun sona ermiş veya odadan çıkarılmışsın.', 'SESSION_GONE');
     player.connected = true;
     player.disconnectedAt = null;
-    if (!this.connected(room).some((p) => p.id === room.adminId)) room.adminId = player.id;
+    if (room.hostId === player.id) {
+      room.adminId = player.id;
+      room.hostId = null;
+      if (room.status === 'lobby') room.notice = `${player.nickname} geri döndü.`;
+    } else if (!this.player(room, room.adminId)?.connected) this.standIn(room, player);
+    this.arrive(room, player);
     this.touch(room);
     return { room, player, token };
+  }
+  /** Give an unattended turn a narrator and continue a game that only waited for this player. */
+  arrive(room, player) {
+    const g = room.game;
+    if (!g || room.status !== 'paused') return;
+    if (!g.describerId && player.team === g.team) {
+      g.describerId = this.chooseDescriber(room, g.team);
+      if (this.enough(room)) this.proceed(room);
+    } else if (g.describerId === player.id) {
+      const brief = g.waiting?.from === 'ready' || this.now() <= g.waiting?.until;
+      if (brief && this.enough(room)) this.proceed(room);
+      else room.notice = `${player.nickname} geri döndü. Hazır olunca devam edin.`;
+    }
+  }
+  /** Leave the paused state without changing the card, the narrator or the remaining time. */
+  proceed(room) {
+    const g = room.game;
+    g.waiting = null;
+    if (g.remainingMs <= 0) this.nextTurn(room);
+    else if (!g.currentId) {
+      room.status = 'ready';
+      room.notice = 'Anlatıcı hazır olduğunda başlayabilir.';
+    } else {
+      room.status = 'countdown';
+      g.countdownEnd = this.now() + 3000;
+    }
   }
   remaining(room) {
     const g = room.game;
@@ -188,9 +237,14 @@ class GameStore {
     room.game.deadline = null;
     room.game.countdownEnd = null;
   }
-  pause(room, reason) {
-    if (!room.game || ['finished', 'transition', 'challenge'].includes(room.status)) return;
+  /** `waiting` marks a pause caused by a lost connection, not by a decision of the admin. */
+  pause(room, reason, waiting = false) {
+    if (!room.game || ['lobby', 'finished', 'transition', 'challenge'].includes(room.status))
+      return;
     this.freeze(room);
+    if (!waiting) room.game.waiting = null;
+    else if (room.status !== 'paused')
+      room.game.waiting = { from: room.status, until: this.now() + LIMITS.autoResumeMs };
     room.status = 'paused';
     room.notice = reason;
   }
@@ -199,13 +253,25 @@ class GameStore {
     if (!p || !p.connected) return;
     p.connected = false;
     p.disconnectedAt = this.now();
-    if (room.adminId === p.id) this.transferAdmin(room);
-    if (room.game && (room.game.describerId === p.id || !this.enough(room)))
-      this.pause(room, 'Bağlantı kesildi. Oyuncular dönünce yönetici devam ettirebilir.');
+    if (room.adminId === p.id) this.standIn(room, this.connected(room)[0]);
+    if (room.game?.describerId === p.id)
+      this.pause(
+        room,
+        `${p.nickname} bağlantısını kaybetti. Süre durdu; dönünce kaldığınız yerden devam edersiniz.`,
+        true,
+      );
     this.touch(room);
   }
+  /** Temporary admin: the original one takes the role back on return. */
+  standIn(room, player) {
+    if (!player) return;
+    room.hostId ??= room.adminId;
+    room.adminId = player.id;
+    if (room.status === 'lobby')
+      room.notice = `Yönetici dönene kadar odayı ${player.nickname} yönetiyor.`;
+  }
   transferAdmin(room) {
-    const next = this.connected(room)[0];
+    const next = this.connected(room)[0] || room.players[0];
     if (next) {
       room.adminId = next.id;
       room.notice = `${next.nickname} artık oda yöneticisi.`;
@@ -215,8 +281,15 @@ class GameStore {
     const p = this.player(room, playerId);
     if (!p) return;
     const wasDescriber = room.game?.describerId === p.id;
+    if (room.game?.lastDescriber[p.team] === p.id) {
+      // Step the rotation back so the next teammate in line is not skipped.
+      const roster = room.players.filter((q) => q.team === p.team);
+      room.game.lastDescriber[p.team] = roster[roster.indexOf(p) - 1]?.id ?? null;
+    }
     room.players = room.players.filter((p) => p.id !== playerId);
+    if (room.hostId === playerId) room.hostId = null;
     if (room.adminId === playerId) this.transferAdmin(room);
+    if (room.hostId === room.adminId) room.hostId = null;
     if (wasDescriber && room.game && !['transition', 'finished'].includes(room.status)) {
       // Settle a pending review before its narrator leaves; no unresolved references.
       if (room.game.challenge) this.resolveChallenge(room, false);
@@ -230,7 +303,7 @@ class GameStore {
     if (room.game && !this.enough(room))
       this.pause(
         room,
-        'Her takımda iki bağlı oyuncu gerekiyor. Eksik oyuncular dönmeli veya lobiye dönülmeli.',
+        'Her takımda en az iki oyuncu gerekiyor. Oda koduyla yeni biri katılabilir veya lobiye dönebilirsiniz.',
       );
     this.touch(room);
     if (!room.players.length) this.rooms.delete(room.code);
@@ -249,23 +322,31 @@ class GameStore {
   }
   nextTurn(room) {
     const g = room.game;
+    g.remainingMs = room.settings.turnDuration * 1000;
+    this.seatDescriber(room, other(g.team));
+  }
+  /** Return the open card to the pool and hand the current clock to a new narrator. */
+  seatDescriber(room, team) {
+    const g = room.game;
     const oldCardId = g.currentId;
-    g.team = other(g.team);
-    g.describerId = this.chooseDescriber(room, g.team);
+    g.team = team;
+    g.describerId = this.chooseDescriber(room, team);
     g.pool = shuffle(g.pool);
     if (g.pool.length > 1 && g.pool[0] === oldCardId)
       [g.pool[0], g.pool[1]] = [g.pool[1], g.pool[0]];
     g.currentId = null;
     g.reviewedCards = [];
     g.turnId = id();
-    g.remainingMs = room.settings.turnDuration * 1000;
     g.deadline = null;
     g.countdownEnd = null;
+    g.waiting = null;
     room.status = this.enough(room) && g.describerId ? 'ready' : 'paused';
     room.notice =
-      room.status === 'paused'
-        ? 'Devam etmek için her takımda iki bağlı oyuncu olmalı.'
-        : 'Yeni anlatıcı hazır olduğunda başlayabilir.';
+      room.status === 'ready'
+        ? 'Yeni anlatıcı hazır olduğunda başlayabilir.'
+        : g.describerId
+          ? 'Devam etmek için her takımda en az iki oyuncu olmalı.'
+          : 'Sıradaki takımdan bağlı kimse yok. İlk dönen oyuncu anlatıcı olacak.';
   }
   finishPhase(room) {
     this.freeze(room);
@@ -321,6 +402,7 @@ class GameStore {
     }
     if (!g.pool.length) this.finishPhase(room);
     else {
+      g.waiting = null;
       room.status = 'paused';
       room.notice = invalid
         ? 'İhlal kabul edildi. Kelime puansız çıkarıldı; devam etmeye hazır.'
@@ -374,15 +456,10 @@ class GameStore {
       }
       case 'settings': {
         admin();
-        requireThat(data.version === room.version, 'Oda değişti. Ayarı yeniden seç.', 'STALE');
         const duration =
           data.turnDuration === undefined
             ? room.settings.turnDuration
             : integer(data.turnDuration, 30, 120, 'Tur süresi');
-        if (data.wordsPerPlayer !== undefined) {
-          lobby();
-          integer(data.wordsPerPlayer, 5, 10, 'Kelime adedi');
-        }
         if (data.wordsPerPlayer !== undefined) {
           lobby();
           const count = integer(data.wordsPerPlayer, 5, 10, 'Kelime adedi');
@@ -402,10 +479,14 @@ class GameStore {
       case 'start-game': {
         admin();
         lobby();
-        requireThat(this.enough(room), 'Her takımda en az iki bağlı oyuncu olmalı.');
+        requireThat(this.enough(room), 'Her takımda en az iki oyuncu olmalı.');
         requireThat(
-          room.players.every((p) => p.connected && p.submitted),
-          'Herkes bağlanmalı ve kelimelerini onaylamalı.',
+          room.players.every((p) => p.submitted),
+          'Herkes kelimelerini onaylamalı.',
+        );
+        requireThat(
+          this.connected(room, 'red').length && this.connected(room, 'blue').length,
+          'Her takımdan en az bir kişi bağlı olmalı.',
         );
         const cards = room.players.flatMap((p) => p.words.map((word) => ({ id: id(), word })));
         const team = randomInt(2) ? 'blue' : 'red';
@@ -427,6 +508,7 @@ class GameStore {
           lastResult: null,
           challenge: null,
           reviewedCards: [],
+          waiting: null,
         };
         room.game.describerId = this.chooseDescriber(room, team);
         room.status = 'ready';
@@ -440,7 +522,7 @@ class GameStore {
           'Sıra sende değil.',
           'FORBIDDEN',
         );
-        requireThat(this.enough(room), 'Her takımda iki bağlı kişi gerekiyor.');
+        requireThat(this.enough(room), 'Her takımda en az iki oyuncu olmalı.');
         this.draw(room);
         g.deadline = this.now() + g.remainingMs;
         room.status = 'playing';
@@ -522,32 +604,40 @@ class GameStore {
           !g.lastResult || this.now() - g.lastResult.at > LIMITS.reviewMs || g.lastResult.reviewed,
           'Son kelime için itiraz süresinin bitmesini bekle.',
         );
-        requireThat(this.enough(room), 'Devam etmek için her takımda iki bağlı kişi olmalı.');
+        requireThat(this.enough(room), 'Devam etmek için her takımda en az iki oyuncu olmalı.');
         g.phase++;
         g.pool = shuffle(g.cards.map((c) => c.id));
         g.currentId = null;
         g.lastResult = null;
         g.reviewedCards = [];
-        if (g.remainingMs > 0 && this.player(room, g.describerId)?.connected) {
+        if (g.remainingMs > 0 && this.narratorConnected(room)) {
           room.status = 'countdown';
           g.countdownEnd = this.now() + 3000;
         } else this.nextTurn(room);
         break;
       }
       case 'resume-game': {
-        admin();
+        // After a dropped connection the returning narrator may continue without the admin.
+        if (!(g?.waiting && g.describerId === p.id)) admin();
         requireThat(g && room.status === 'paused', 'Oyun duraklatılmış değil.');
-        requireThat(this.enough(room), 'Her takımda en az iki bağlı oyuncu olmalı.');
+        requireThat(this.enough(room), 'Her takımda en az iki oyuncu olmalı.');
         requireThat(
-          this.player(room, g.describerId)?.connected,
-          'Anlatıcının geri dönmesini bekle veya oyuncuyu odadan çıkar.',
+          this.narratorConnected(room),
+          'Anlatıcının dönmesini bekle veya sırayı takım arkadaşına ver.',
         );
+        this.proceed(room);
+        break;
+      }
+      case 'skip-describer': {
+        admin();
+        requireThat(
+          g && ['ready', 'paused'].includes(room.status) && data.turnId === g.turnId,
+          'Sıra şu an devredilemez.',
+          'STALE',
+        );
+        requireThat(this.canSkip(room), 'Takımda sırayı alabilecek bağlı başka oyuncu yok.');
         if (g.remainingMs <= 0) this.nextTurn(room);
-        else if (!g.currentId) room.status = 'ready';
-        else {
-          room.status = 'countdown';
-          g.countdownEnd = this.now() + 3000;
-        }
+        else this.seatDescriber(room, g.team);
         break;
       }
       case 'pause-game':
@@ -584,6 +674,7 @@ class GameStore {
         admin();
         requireThat(this.player(room, data.playerId)?.connected, 'Bağlı bir oyuncu seç.');
         room.adminId = data.playerId;
+        room.hostId = null;
         break;
       case 'leave':
         this.remove(room, p.id);
@@ -604,7 +695,7 @@ class GameStore {
     }
     if (room.status === 'countdown' && g.countdownEnd <= now) {
       g.countdownEnd = null;
-      if (!this.enough(room) || !this.player(room, g.describerId)?.connected)
+      if (!this.enough(room) || !this.narratorConnected(room))
         this.pause(room, 'Oyuncu bekleniyor.');
       else {
         if (!g.currentId) this.draw(room);
@@ -613,22 +704,30 @@ class GameStore {
       }
       changed = true;
     }
-    for (const p of [...room.players]) {
-      if (
-        !p.connected &&
-        p.disconnectedAt !== null &&
-        now - p.disconnectedAt >= LIMITS.reconnectMs
-      ) {
-        this.remove(room, p.id);
-        changed = true;
-      }
-    }
-    if (now - room.updatedAt >= LIMITS.roomTtlMs) {
+    const away = (p, ms) =>
+      !p.connected && p.disconnectedAt !== null && now - p.disconnectedAt >= ms;
+    if (room.status === 'lobby' && this.connected(room).length)
+      for (const p of [...room.players])
+        if (away(p, LIMITS.idleSeatMs) && !p.words.some(Boolean)) {
+          this.remove(room, p.id);
+          changed = true;
+        }
+    if (
+      now - room.updatedAt >= LIMITS.roomTtlMs ||
+      room.players.every((p) => away(p, LIMITS.abandonedRoomMs))
+    ) {
       this.rooms.delete(room.code);
       changed = true;
     }
     if (changed) this.touch(room);
     return changed;
+  }
+  canSkip(room) {
+    const g = room.game;
+    return (
+      ['ready', 'paused'].includes(room.status) &&
+      this.connected(room, g.team).some((p) => p.id !== g.describerId)
+    );
   }
   /** Build a separate projection per recipient; never broadcast the hidden pool. */
   view(room, playerId) {
@@ -697,6 +796,12 @@ class GameStore {
               p.team !== g.team &&
               room.status === 'playing' &&
               !g.reviewedCards.includes(g.currentId),
+            canResume:
+              room.status === 'paused' &&
+              (p.id === room.adminId || (!!g.waiting && p.id === g.describerId)) &&
+              this.enough(room) &&
+              this.narratorConnected(room),
+            canSkip: p.id === room.adminId && this.canSkip(room),
             challenge: g.challenge
               ? {
                   by: g.challenge.by,
@@ -732,8 +837,13 @@ class GameStore {
         p.disconnectedAt = this.now();
       });
       if (room.game && ['playing', 'ready', 'countdown', 'paused'].includes(room.status)) {
-        room.status = 'paused';
-        room.notice = 'Sunucu yeniden başladı. Herkes bağlanınca yönetici devam ettirebilir.';
+        this.pause(
+          room,
+          'Sunucu yeniden başladı. Herkes dönünce kaldığınız yerden devam edin.',
+          true,
+        );
+        // After a restart someone at the table confirms before the clock runs again.
+        if (room.game.waiting) room.game.waiting.until = 0;
       }
       this.rooms.set(room.code, room);
     }

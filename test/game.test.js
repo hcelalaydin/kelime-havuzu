@@ -220,7 +220,7 @@ test('rejected challenge cannot be spammed for the same current card', () => {
   f.correct();
   assert.equal(g.scores.red + g.scores.blue, 1);
 });
-test('narrator disconnect, authenticated resume, admin transfer and frozen clock', () => {
+test('narrator loss freezes the clock; a quick return continues the same word by itself', () => {
   const f = fixture();
   f.start();
   f.draw();
@@ -234,38 +234,150 @@ test('narrator disconnect, authenticated resume, admin transfer and frozen clock
   assert.throws(() => f.store.resume({ roomCode: f.room.code, token: '0'.repeat(64) }), GameError);
   const resumed = f.store.resume({ roomCode: f.room.code, token: narrator.token });
   assert.equal(resumed.player.id, narrator.player.id);
-  assert.equal(f.room.status, 'paused');
-  f.act(f.room.adminId, 'resume-game');
+  assert.equal(f.room.status, 'countdown');
   f.advance(3000);
   assert.equal(f.room.game.currentId, word);
+  assert.equal(f.store.remaining(f.room), 59000);
   assert.equal(f.room.status, 'playing');
-  f.store.disconnect(f.room, f.room.adminId);
-  assert(f.store.player(f.room, f.room.adminId).connected);
 });
-test('non-narrator loss pauses only when fewer than two connected members remain', () => {
-  const f = fixture(8);
+test('after a long absence the returning narrator keeps the seat and continues without the admin', () => {
+  const f = fixture(6);
   f.start();
   f.draw();
-  const team = f.room.game.team;
-  const candidates = f.room.players.filter(
-    (p) => p.id !== f.room.game.describerId && p.team === team,
+  const narrator = f.members.find((m) => m.player.id === f.room.game.describerId);
+  const word = f.room.game.currentId;
+  const bystander = f.members.find(
+    (m) => m !== narrator && m.player.team === narrator.player.team && m !== f.first,
   );
-  f.store.disconnect(f.room, candidates[0].id);
-  assert.equal(f.room.status, 'playing');
-  f.store.disconnect(f.room, candidates[1].id);
-  assert.equal(f.room.status, 'playing');
-  f.store.disconnect(f.room, candidates[2].id);
+  f.act(f.first, 'transfer-admin', {
+    playerId: f.members.find((m) => m !== narrator && m !== bystander && m !== f.first).player.id,
+  });
+  f.store.disconnect(f.room, narrator.player.id);
+  f.advance(45 * 60000);
+  assert(f.store.player(f.room, narrator.player.id));
+  f.store.resume({ roomCode: f.room.code, token: narrator.token });
   assert.equal(f.room.status, 'paused');
+  assert.equal(f.store.view(f.room, bystander.player.id).game.canResume, false);
+  assert.throws(() => f.act(bystander, 'resume-game'), /yöneticisine/);
+  assert.equal(f.store.view(f.room, narrator.player.id).game.canResume, true);
+  f.act(narrator, 'resume-game');
+  f.advance(3000);
+  assert.equal(f.room.status, 'playing');
+  assert.equal(f.room.game.currentId, word);
 });
-test('disconnected player expiration and kicked narrator recover; cards remain in the pool', () => {
+test('a pause by the admin is never undone by a reconnecting narrator', () => {
+  const f = fixture(6);
+  f.start();
+  f.draw();
+  const narrator = f.members.find((m) => m.player.id === f.room.game.describerId);
+  const admin = f.members.find((m) => m !== narrator);
+  if (f.room.adminId !== admin.player.id)
+    f.act(f.room.adminId, 'transfer-admin', { playerId: admin.player.id });
+  f.act(admin, 'pause-game');
+  f.store.disconnect(f.room, narrator.player.id);
+  f.store.resume({ roomCode: f.room.code, token: narrator.token });
+  assert.equal(f.room.status, 'paused');
+  assert.match(f.room.notice, /geri döndü/);
+  assert.throws(() => f.act(narrator, 'resume-game'), GameError);
+  f.act(admin, 'resume-game');
+  assert.equal(f.room.status, 'countdown');
+});
+test('a narrator who drops before starting simply gets the start button back', () => {
+  const f = fixture();
+  f.start();
+  const narrator = f.members.find((m) => m.player.id === f.room.game.describerId);
+  f.store.disconnect(f.room, narrator.player.id);
+  f.advance(10 * 60000);
+  f.store.resume({ roomCode: f.room.code, token: narrator.token });
+  assert.equal(f.room.status, 'ready');
+  assert.equal(f.store.remaining(f.room), 60000);
+  f.draw();
+  assert.equal(f.room.status, 'playing');
+});
+test('admin role is lent while the admin is away and returns with them', () => {
+  const f = fixture();
+  f.store.disconnect(f.room, f.first.player.id);
+  const standIn = f.room.adminId;
+  assert.notEqual(standIn, f.first.player.id);
+  f.store.disconnect(f.room, standIn);
+  assert(f.store.player(f.room, f.room.adminId).connected);
+  f.store.resume({
+    roomCode: f.room.code,
+    token: f.members.find((m) => m.player.id === standIn).token,
+  });
+  assert.notEqual(f.room.adminId, standIn);
+  f.store.resume({ roomCode: f.room.code, token: f.first.token });
+  assert.equal(f.room.adminId, f.first.player.id);
+  // An explicit hand-over while the original admin is away is final.
+  f.store.disconnect(f.room, f.first.player.id);
+  const chosen = f.room.players.find((p) => p.connected && p.id !== f.room.adminId);
+  f.act(f.room.adminId, 'transfer-admin', { playerId: chosen.id });
+  f.store.resume({ roomCode: f.room.code, token: f.first.token });
+  assert.equal(f.room.adminId, chosen.id);
+});
+test('admin can pass the turn to a teammate; clock and score stay, stale clicks are rejected', () => {
+  const f = fixture();
+  f.start();
+  f.draw();
+  f.correct();
+  f.advance(20000);
+  const g = f.room.game;
+  const { team, describerId, turnId } = g;
+  const mate = f.members.find((m) => m.player.team === team && m.player.id !== describerId);
+  f.store.disconnect(f.room, describerId);
+  assert.equal(f.store.view(f.room, f.room.adminId).game.canSkip, true);
+  f.act(f.room.adminId, 'skip-describer', { turnId });
+  assert.equal(f.room.status, 'ready');
+  assert.equal(g.team, team);
+  assert.equal(g.describerId, mate.player.id);
+  assert.equal(f.store.remaining(f.room), 40000);
+  assert.equal(g.scores[team], 1);
+  assert.throws(() => f.act(f.room.adminId, 'skip-describer', { turnId }), GameError);
+  f.draw();
+  assert.equal(f.store.remaining(f.room), 40000);
+  f.store.disconnect(f.room, mate.player.id);
+  assert.equal(f.store.view(f.room, f.room.adminId).game.canSkip, false);
+  assert.throws(
+    () => f.act(f.room.adminId, 'skip-describer', { turnId: g.turnId }),
+    /bağlı başka oyuncu yok/,
+  );
+});
+test('a turn without any connected narrator starts as soon as a teammate returns', () => {
+  const f = fixture();
+  f.start();
+  f.draw();
+  const waitingTeam = f.members.filter((m) => m.player.team !== f.room.game.team);
+  for (const m of waitingTeam) f.store.disconnect(f.room, m.player.id);
+  assert.equal(f.room.status, 'playing');
+  f.advance(60000);
+  assert.equal(f.room.status, 'paused');
+  assert.equal(f.room.game.describerId, null);
+  f.store.resume({ roomCode: f.room.code, token: waitingTeam[1].token });
+  assert.equal(f.room.status, 'ready');
+  assert.equal(f.room.game.describerId, waitingTeam[1].player.id);
+  f.draw();
+  assert.equal(f.room.status, 'playing');
+});
+test('locked phones of guessers and opponents never stop the turn', () => {
+  const f = fixture(4);
+  f.start();
+  f.draw();
+  for (const p of f.room.players)
+    if (p.id !== f.room.game.describerId) f.store.disconnect(f.room, p.id);
+  assert.equal(f.room.status, 'playing');
+  f.correct();
+  assert.equal(f.room.game.scores.red + f.room.game.scores.blue, 1);
+});
+test('nobody loses a seat mid-game by being offline; a kicked narrator is replaced', () => {
   const f = fixture(8);
   f.start();
   f.draw();
   const total = f.room.game.cards.length;
   const narrator = f.room.game.describerId;
   f.store.disconnect(f.room, narrator);
-  f.advance(LIMITS.reconnectMs);
-  assert(!f.store.player(f.room, narrator));
+  f.advance(LIMITS.idleSeatMs * 3);
+  assert(f.store.player(f.room, narrator));
+  f.act(f.room.adminId, 'kick', { playerId: narrator });
   assert.equal(f.room.game.cards.length, total);
   assert.equal(f.room.status, 'paused');
   f.act(f.room.adminId, 'resume-game');
@@ -279,6 +391,74 @@ test('disconnected player expiration and kicked narrator recover; cards remain i
   f.act(f.room.adminId, 'kick', { playerId: target });
   assert.equal(f.room.status, 'paused');
   assert.notEqual(f.room.game.describerId, target);
+});
+test('removing a narrator does not restart the rotation of the team', () => {
+  const f = fixture(8);
+  f.start();
+  const team = f.room.game.team;
+  const roster = f.room.players.filter((p) => p.team === team).map((p) => p.id);
+  for (let i = 0; i < 2; i++) {
+    f.draw();
+    f.advance(60000);
+  }
+  assert.equal(f.room.game.describerId, roster[1]);
+  f.store.remove(f.room, roster[1]);
+  f.act(f.room.adminId, 'resume-game');
+  f.draw();
+  f.advance(60000);
+  assert.equal(f.room.game.describerId, roster[2]);
+});
+test('lobby frees only empty idle seats; written words and a lone host are kept', () => {
+  const f = fixture(4);
+  f.act(f.members[1], 'save-words', {
+    wordsVersion: 1,
+    words: ['bir', '', '', '', ''],
+    submitted: false,
+  });
+  f.store.disconnect(f.room, f.members[1].player.id);
+  f.store.disconnect(f.room, f.members[2].player.id);
+  f.advance(LIMITS.idleSeatMs - 1);
+  assert.equal(f.room.players.length, 4);
+  f.advance(1);
+  assert.deepEqual(
+    f.room.players.map((p) => p.id),
+    [0, 1, 3].map((i) => f.members[i].player.id),
+  );
+  // Host creates a room and switches to a messenger to send the invitation.
+  const solo = fixture(1);
+  solo.store.disconnect(solo.room, solo.first.player.id);
+  solo.advance(LIMITS.idleSeatMs * 2);
+  assert.equal(
+    solo.store.resume({ roomCode: solo.room.code, token: solo.first.token }).room,
+    solo.room,
+  );
+});
+test('abandoned rooms expire and never block new rooms at capacity', () => {
+  const f = fixture(2);
+  for (const m of f.members) f.store.disconnect(f.room, m.player.id);
+  f.advance(LIMITS.abandonedRoomMs - 1);
+  assert(f.store.rooms.has(f.room.code));
+  f.advance(1);
+  assert(!f.store.rooms.has(f.room.code));
+  const full = fixture(1);
+  while (full.store.rooms.size < LIMITS.rooms) full.store.create({ nickname: 'Dolu' });
+  assert.throws(() => full.store.create({ nickname: 'Yeni' }), /çok fazla oda/);
+  full.store.disconnect(full.room, full.first.player.id);
+  assert.throws(() => full.store.create({ nickname: 'Yeni' }), /çok fazla oda/);
+  full.advance(LIMITS.idleSeatMs);
+  assert(full.store.create({ nickname: 'Yeni' }).room);
+  assert(!full.store.rooms.has(full.room.code));
+});
+test('a submitted player may lock the phone while the others finish writing', () => {
+  const f = fixture(4);
+  f.fill();
+  f.store.disconnect(f.room, f.members[1].player.id);
+  f.act(f.first, 'start-game');
+  assert.equal(f.room.status, 'ready');
+  const g = fixture(4);
+  g.fill();
+  for (const i of [1, 3]) g.store.disconnect(g.room, g.members[i].player.id);
+  assert.throws(() => g.act(g.first, 'start-game'), /en az bir kişi bağlı/);
 });
 test('countdown cancels on disconnect/reset; old countdown never starts a new game', () => {
   const f = fixture();
@@ -307,7 +487,11 @@ test('snapshot restoration authenticates original players and resumes without co
   const room = restored.rooms.get(f.room.code);
   assert.equal(room.status, 'paused');
   assert.equal(room.game.remainingMs, 48000);
-  for (const m of f.members) restored.resume({ roomCode: room.code, token: m.token });
+  for (const m of [...f.members].reverse())
+    restored.resume({ roomCode: room.code, token: m.token });
+  // The clock waits for a confirmation and the first player to reconnect does not keep the role.
+  assert.equal(room.status, 'paused');
+  assert.equal(room.adminId, f.first.player.id);
   restored.act(room, room.adminId, 'resume-game');
   assert.equal(room.status, 'countdown');
 });
@@ -347,7 +531,7 @@ test('invalid payloads, out-of-order commands and unauthorized actions leave sta
     GameError,
   );
 });
-test('Turkish nickname normalization, player cap, and only-lobby new joins', () => {
+test('Turkish nickname normalization and player cap', () => {
   const f = fixture(32);
   assert.throws(
     () => f.store.join({ roomCode: f.room.code, nickname: 'Fazla', team: 'red' }),
@@ -359,11 +543,43 @@ test('Turkish nickname normalization, player cap, and only-lobby new joins', () 
     () => other.store.join({ roomCode: other.room.code, nickname: 'ipek', team: 'blue' }),
     /kullanılıyor/,
   );
+});
+test('a new player can join a running game, takes turns and must write words for the next one', () => {
+  const f = fixture(4);
   f.start();
+  f.draw();
+  const total = f.room.game.cards.length;
+  const late = f.store.join({ roomCode: f.room.code, nickname: 'Geç Kalan', team: 'red' });
+  assert.equal(f.room.status, 'playing');
+  assert.equal(f.room.game.cards.length, total);
+  const narrators = new Set();
+  for (let i = 0; i < 6; i++) {
+    narrators.add(f.room.game.describerId);
+    f.advance(60000);
+    if (f.room.status === 'ready') f.draw();
+  }
+  assert(narrators.has(late.player.id));
+  // The name of an offline player cannot be taken over with the room code alone.
+  f.store.disconnect(f.room, f.members[1].player.id);
   assert.throws(
-    () => f.store.join({ roomCode: f.room.code, nickname: 'Yeni', team: 'red' }),
-    /Oyun başladı/,
+    () => f.store.join({ roomCode: f.room.code, nickname: 'Oyuncu 1', team: 'red' }),
+    /bağlantısı kopuk/,
   );
+  f.act(f.room.adminId, 'return-lobby');
+  assert.throws(() => f.act(f.room.adminId, 'start-game'), /onaylamalı/);
+});
+test('a team that shrinks below two can be completed with a new player', () => {
+  const f = fixture(4);
+  f.start();
+  f.draw();
+  const team = f.room.game.team;
+  const mate = f.room.players.find((p) => p.team === team && p.id !== f.room.game.describerId);
+  f.store.remove(f.room, mate.id);
+  assert.equal(f.room.status, 'paused');
+  assert.throws(() => f.act(f.room.adminId, 'resume-game'), /en az iki oyuncu/);
+  f.store.join({ roomCode: f.room.code, nickname: 'Yedek', team });
+  f.act(f.room.adminId, 'resume-game');
+  assert.equal(f.room.status, 'countdown');
 });
 test('narrator can leave at phase boundary without turning an empty pool into a stuck turn', () => {
   const f = fixture(8);
@@ -393,6 +609,82 @@ test('departure during a last-word challenge still finishes the phase', () => {
   assert.equal(g.challenge, null);
   f.act(f.room.adminId, 'next-phase');
   assert.equal(g.phase, 2);
+});
+test('rooms saved by the previous release restore without the new fields', () => {
+  const f = fixture();
+  f.start();
+  f.draw();
+  const data = f.store.serialize();
+  delete data.rooms[0].hostId;
+  delete data.rooms[0].game.waiting;
+  const restored = new GameStore({ now: () => 200000 });
+  restored.restore(JSON.parse(JSON.stringify(data)));
+  const room = restored.rooms.get(f.room.code);
+  for (const m of f.members) restored.resume({ roomCode: room.code, token: m.token });
+  assert.equal(room.status, 'paused');
+  restored.act(room, room.adminId, 'resume-game');
+  assert.equal(room.status, 'countdown');
+});
+test('random drops, returns, skips and late joins never strand the table', () => {
+  for (let seed = 1; seed <= 40; seed++) {
+    const f = fixture(4 + (seed % 5));
+    f.start();
+    let n = seed;
+    const random = (max) => {
+      n = (n * 1664525 + 1013904223) >>> 0;
+      return Math.floor((n / 4294967296) * max);
+    };
+    const tokens = new Map(f.members.map((m) => [m.player.id, m.token]));
+    for (let step = 0; step < 300 && f.room.status !== 'finished'; step++) {
+      const online = f.room.players.filter((p) => p.connected);
+      const offline = f.room.players.filter((p) => !p.connected);
+      const choice = random(10);
+      if (choice < 3 && online.length > 1)
+        f.store.disconnect(f.room, online[random(online.length)].id);
+      else if (choice < 6 && offline.length)
+        f.store.resume({
+          roomCode: f.room.code,
+          token: tokens.get(offline[random(offline.length)].id),
+        });
+      else if (choice === 6) f.advance(1000 * (1 + random(90)));
+      else if (choice === 7 && f.room.players.length < 12) {
+        const late = f.store.join({
+          roomCode: f.room.code,
+          nickname: `Geç ${seed} ${step}`,
+          team: random(2) ? 'red' : 'blue',
+        });
+        tokens.set(late.player.id, late.token);
+      } else if (f.store.view(f.room, f.room.adminId).game.canSkip && random(2))
+        f.act(f.room.adminId, 'skip-describer', { turnId: f.room.game.turnId });
+      else if (f.room.status === 'playing') f.correct();
+      const g = f.room.game;
+      assert(f.store.player(f.room, f.room.adminId).connected);
+      assert(f.room.hostId !== f.room.adminId);
+      if (['ready', 'playing', 'countdown'].includes(f.room.status))
+        assert(f.store.player(f.room, g.describerId).connected);
+      assert(g.currentId === null || g.pool.includes(g.currentId));
+      assert(f.store.remaining(f.room) >= 0);
+      if (f.room.status === 'transition') {
+        f.advance(5001);
+        f.act(f.room.adminId, 'next-phase');
+      }
+    }
+    if (f.room.status === 'finished') continue;
+    // Whatever happened, everybody returning must always be enough to finish the game.
+    for (const p of f.room.players)
+      if (!p.connected) f.store.resume({ roomCode: f.room.code, token: tokens.get(p.id) });
+    for (let step = 0; step < 2000 && f.room.status !== 'finished'; step++) {
+      if (f.room.status === 'paused') f.act(f.room.adminId, 'resume-game');
+      else if (f.room.status === 'ready') f.draw();
+      else if (f.room.status === 'countdown') f.advance(3000);
+      else if (f.room.status === 'playing') f.correct();
+      else if (f.room.status === 'transition') {
+        f.advance(5001);
+        f.act(f.room.adminId, 'next-phase');
+      }
+    }
+    assert.equal(f.room.status, 'finished');
+  }
 });
 test('mixed actions retain deadline and score/pool invariants', () => {
   for (let seed = 1; seed <= 20; seed++) {

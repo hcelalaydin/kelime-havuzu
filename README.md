@@ -21,7 +21,7 @@ npm ci
 npm start
 ```
 
-Tarayıcıda `http://localhost:3000` açılır. Varsayılan kayıt dizini `state/`; Git'e eklenmez. Aynı cihazda oyuncu denemek için ayrı tarayıcı profilleri/özel pencereler kullanın. Bir oyuncunun oturumunu kopyalanmış sekmelerde eşzamanlı kullanmak önceki bağlantıyı kapatır.
+Tarayıcıda `http://localhost:3000` açılır. Varsayılan kayıt dizini `state/`; Git'e eklenmez. Aynı cihazda oyuncu denemek için ayrı tarayıcı profilleri/özel pencereler kullanın. Aynı oyuncu iki sekmede açılırsa eski sekme durur ve “Burada devam et” ile geri alınabilir.
 
 ```sh
 npm run lint

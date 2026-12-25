@@ -7,7 +7,7 @@
 3. Herkes kendi telefonundan katılsın ve takımını seçsin. Beş kişiyseniz 3–2, yedi kişiyseniz 4–3 oynayabilirsiniz. Her takımda en az iki kişi gerekir.
 4. Yönetici kişi başı 5–10 kelime ve 30–120 saniye tur süresi seçer. “Takımları karıştır” dengeli rastgele dağılım yapar.
 5. Kelime veya kısa ifadeler yazın. Yazılar otomatik kaydolur; fanus ve oyuncu listesi yalnızca adetleri gösterir. “Kâğıtlarım hazır” ile onaylayın. Başlamadan düzenleyebilirsiniz.
-6. Herkes bağlı ve hazır olunca yönetici oyunu başlatır. İlk takım kura ile seçilir.
+6. Herkes kelimelerini onaylayınca yönetici oyunu başlatır. Onaylayan oyuncu beklerken ekranını kapatabilir; her takımdan en az bir kişinin bağlı olması yeter. İlk takım kura ile seçilir.
 
 ## Oyna
 
@@ -34,10 +34,13 @@ Yönetici oyun içinde tur süresini değiştirebilir. Bu, sürmekte olan turu v
 
 ## Bağlantı kesilirse
 
-- Aynı sekme açık kaldığında otomatik yeniden bağlanılır. Sayfayı yenileyince oyuncu kimliğin ve yazıların korunur.
-- Anlatıcı koparsa veya bir takımda iki bağlı kişi kalmazsa süre donar. Herkes dönünce yönetici “Kaldığımız yerden devam” der.
-- Oyuncunun yeri iki dakika tutulur. Sonra odadan çıkarılır; başlamış oyuna yeni oyuncu eklenmez. Gerekirse yönetici lobiye dönerek yeni oyun açabilir.
-- Yönetici ayrılırsa en eski bağlı oyuncu yönetici olur. Eski yönetici dönünce görevi otomatik geri almaz.
+- Oyun açıkken telefonun ekranı açık tutulur (tarayıcı destekliyorsa). Ekran yine de kapanırsa, başka uygulamaya geçersen veya sekmeyi kapatırsan **oyundan atılmazsın**; aynı tarayıcıda siteyi açınca yerine dönersin.
+- Yalnızca anlatıcı koparsa süre donar. 30 saniye içinde dönerse oyun üç saniyelik sayımla kendiliğinden sürer; daha geç dönerse anlatıcı veya yönetici “Kaldığımız yerden devam” der.
+- Anlatıcı dönmeyecekse yönetici “Sırayı takım arkadaşına ver” diyebilir. Kalan süre ve puanlar korunur, açık kelime fanusa geri döner.
+- Tahmin edenlerin veya rakiplerin ekranı kapanınca oyun durmaz.
+- Yönetici koparsa oda geçici olarak başka bir oyuncuya geçer; yönetici dönünce görevini geri alır. Bilerek devredilen yöneticilik geri dönmez.
+- Başlamış oyuna oda koduyla yeni oyuncu katılabilir; sıraya eklenir, kelime yazmaz. Farklı telefon veya tarayıcıya geçen oyuncu da bu yolla başka bir adla girer. Takma ad tek başına eski yeri geri vermez.
+- Lobide hiç kelime yazmamış ve 10 dakikadır çevrimdışı olan oyuncu listeden düşer. Herkesin ayrıldığı oda iki saat sonra kapanır.
 - Oyun sırasında bir oyuncu ayrılırsa yazdığı kelimeler havuzda kalır.
 - “Odadan ayrıl” kaydını siler; yeniden katılmak sayfa yenilemekle aynı değildir.
 - Sunucu yeniden başladığında kalıcı diskteki oyunlar geri gelir; süre otomatik akmaz, yönetici devam ettirir.

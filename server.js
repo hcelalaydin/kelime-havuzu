@@ -32,6 +32,9 @@ function createApplication({
   };
   const io = new Server(server, {
     maxHttpBufferSize: 16384,
+    // Notice a locked phone within ~25 s so a missing narrator does not burn the turn.
+    pingInterval: 10000,
+    pingTimeout: 15000,
     serveClient: true,
     allowRequest: (req, done) => done(null, allowed(req)),
   });
@@ -59,6 +62,7 @@ function createApplication({
   const bindings = new Map(); // Stable player ID -> the one currently authorized socket.
   const buckets = new Map();
   const ipCounts = new Map();
+  const recentEntries = new Map(); // Request ID -> seat, for a create/join whose reply was lost.
   function quota(key, limit, windowMs) {
     const time = now();
     let b = buckets.get(key);
@@ -145,14 +149,30 @@ function createApplication({
           throw new GameError('İstek biçimi geçersiz.');
         let result;
         if (['create', 'join', 'resume'].includes(type)) {
-          if (socket.data.membership) throw new GameError('Önce mevcut odadan ayrıl.');
+          const seat = socket.data.membership;
+          if (seat && type !== 'resume') throw new GameError('Önce mevcut odadan ayrıl.');
           if (!quota(`entry:${ip}`, 180, 60000))
             throw new GameError('Çok fazla oda denemesi. Bir dakika bekle.', 'RATE_LIMIT');
           if (type === 'create' && !quota(`create:${ip}`, 12, 60000))
             throw new GameError('Bu ağdan çok fazla oda açıldı. Bir dakika bekle.', 'RATE_LIMIT');
-          result = store[type](payload);
+          const earlier = type === 'resume' ? null : recentEntries.get(packet.id);
+          result = earlier ? store.resume(earlier) : store[type](payload);
           room = result.room;
+          if (seat && seat.playerId !== result.player.id) {
+            const previous = store.rooms.get(seat.roomCode);
+            detach(socket);
+            if (previous) {
+              store.disconnect(previous, seat.playerId);
+              publish(previous);
+            }
+          }
           bind(socket, result);
+          if (type !== 'resume')
+            recentEntries.set(packet.id, {
+              roomCode: room.code,
+              token: result.token,
+              until: now() + 120000,
+            });
         } else {
           const m = socket.data.membership;
           if (!m || bindings.get(m.playerId) !== socket)
@@ -204,6 +224,14 @@ function createApplication({
         if (room) publish(room);
       }
     });
+    // Lets a waking phone find out whether its connection is still alive and refresh the table.
+    socket.on('sync', (acknowledge) => {
+      if (typeof acknowledge !== 'function' || !quota(`sync:${socket.id}`, 10, 1000)) return;
+      const m = socket.data.membership;
+      const room = m && bindings.get(m.playerId) === socket && store.rooms.get(m.roomCode);
+      acknowledge({ member: !!room });
+      if (room) socket.emit('room-state', store.view(room, m.playerId));
+    });
     socket.on('disconnect', () => {
       ipCounts.set(ip, Math.max(0, (ipCounts.get(ip) || 1) - 1));
       if (!ipCounts.get(ip)) ipCounts.delete(ip);
@@ -240,9 +268,12 @@ function createApplication({
     }
     if (pulse) {
       lastSecond = second;
-      for (const [key, b] of buckets) if (b.until < now()) buckets.delete(key);
+      for (const map of [buckets, recentEntries])
+        for (const [key, entry] of map) if (entry.until < now()) map.delete(key);
     }
-    if (changed || (pulse && store.rooms.size)) persist();
+    const running = () =>
+      [...store.rooms.values()].some((room) => ['playing', 'countdown'].includes(room.status));
+    if (changed || (pulse && (!healthy || running()))) persist();
     if (!healthy) {
       for (const room of store.rooms.values()) {
         store.pause(room, 'Kayıt bağlantısı kesildi. Yönetici biraz sonra devam ettirebilir.');
@@ -253,7 +284,7 @@ function createApplication({
   timer.unref();
   async function close() {
     clearInterval(timer);
-    for (const room of store.rooms.values()) store.pause(room, 'Sunucu yeniden başlıyor.');
+    for (const room of store.rooms.values()) store.pause(room, 'Sunucu yeniden başlıyor.', true);
     persist();
     await new Promise((resolve) => io.close(resolve));
   }

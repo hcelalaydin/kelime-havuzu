@@ -38,3 +38,10 @@ Canlı servis https://kelimehavuzu.pqcrypt.xyz adresinde systemd ve Nginx üzeri
 - Socket.IO alternatif transport denemesini destekler. Giriş formu aria-busy kullanır ve sonuçtan bağımsız butonu açar.
 - 35 birim/entegrasyon testi ve 15 tarayıcı senaryosunun tamamı geçti (masaüstü Chromium, mobil Chromium, mobil WebKit). Canlı HTTP IP üzerinde masaüstü Chromium, mobil Chromium ve mobil WebKit ile oda oluşturma, katılma ve reload sonrası dönüş doğrulandı; HTTPS üzerinden oda oluşturma da geçti.
 - `ecd9e3c` ön yüzü canlıdaki `f2f4f6d` sunucusuna atomik dosya değişimiyle uygulandı; aktif oyunları kesmemek için restart yapılmadı. Önceki dosya özel hotfix-backups dizininde, sürüm işareti `/opt/kelime-havuzu/frontend-version` içinde.
+
+## Ekran kapanınca oyundan atılma — 25 Aralık 2026
+
+- Neden: kopan oyuncu 120 saniye sonra siliniyordu, geri dönüş anahtarı sekmeyle birlikte kayboluyordu ve başlamış oyuna katılım kapalıydı. İki kişilik takımda tahmincinin ekranının kapanması da oyunu durduruyordu.
+- Oyun içinde kimse süre dolduğu için çıkarılmaz; sekme kapansa da aynı tarayıcıdan dönülür; ekran açık tutulur; başlamış oyuna yeni oyuncu katılabilir.
+- Anlatıcı kısa kopmada kendiliğinden devam eder; yönetici sırayı takım arkadaşına verebilir; asıl yönetici dönünce görevini geri alır.
+- Birlikte düzeltilenler: sıradaki takımda bağlı kimse yokken oyunun kilitlenmesi, uyuyan telefonda ölü bağlantının fark edilmemesi, sunucunun reddettiği bağlantının yeniden denenmemesi, yanıtı kaybolan katılmanın hayalet oyuncu bırakması, başkaları yazarken ayar değişikliğinin reddedilmesi, çıkarılan anlatıcıdan sonra sıranın başa sarması, sunucu yeniden başlayınca yöneticiliğin ilk bağlanana geçmesi.

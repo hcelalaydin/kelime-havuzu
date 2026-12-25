@@ -68,8 +68,11 @@ const state = {
   mode: 'create',
   avatar: avatars[0],
   session: null,
+  saved: null, // A seat this browser can return to but has not opened automatically.
   restoring: false,
   replaced: false,
+  resync: true,
+  entry: null, // Last create/join whose reply was lost; retried with the same request ID.
   draftKey: null,
   draft: [],
   dirty: false,
@@ -95,15 +98,28 @@ const storage = {
       return false;
     }
   },
-  remove(key) {
+  remove(key, persistent = false) {
     try {
-      sessionStorage.removeItem(key);
+      (persistent ? localStorage : sessionStorage).removeItem(key);
     } catch {
       /* Storage may be disabled; server session still expires. */
     }
   },
 };
-state.session = storage.read('kh-session', null);
+const SEAT_MS = 6 * 60 * 60 * 1000; // Matches the longest time the server keeps a room.
+/** Kept in localStorage too, so a closed tab or an evicted phone browser can return to its seat. */
+function rememberSession(session) {
+  state.session = session;
+  state.saved = null;
+  storage.write('kh-session', session);
+  storage.write('kh-last-session', { ...session, savedAt: Date.now() }, true);
+}
+function forgetSession(session) {
+  storage.remove('kh-session');
+  // Another tab of this browser may have saved a different player since then.
+  if (storage.read('kh-last-session', null, true)?.token === session?.token)
+    storage.remove('kh-last-session', true);
+}
 state.sound = storage.read('kh-sound', false, true);
 let draftTimer, toastTimer, audioContext, draftFlight;
 const busy = new Set();
@@ -134,8 +150,14 @@ function actionButton(label, type, payload = {}, className = 'primary') {
   });
   return b;
 }
-function setConnection(message) {
+function setConnection(message, label, action) {
   $('connection').replaceChildren(document.createTextNode(message));
+  if (label) {
+    const button = node('button', 'secondary', label);
+    button.type = 'button';
+    button.onclick = action;
+    $('connection').append(button);
+  }
   $('connection').hidden = !message;
   document.body.classList.toggle('connection-blocked', !!message);
 }
@@ -175,7 +197,11 @@ async function sendPacket(packet) {
     ),
   );
 }
-async function command(type, payload = {}, { quiet = false, restoring = false } = {}) {
+async function command(
+  type,
+  payload = {},
+  { quiet = false, restoring = false, id = requestId } = {},
+) {
   if (!socket.connected || state.replaced || (state.restoring && !restoring)) {
     if (!quiet) toast('Bağlantı kurulunca tekrar dene.');
     return null;
@@ -184,7 +210,7 @@ async function command(type, payload = {}, { quiet = false, restoring = false } 
   busy.add(type);
   let result;
   try {
-    const packet = { id: requestId(), type, payload };
+    const packet = { id: id(), type, payload };
     result = await sendPacket(packet);
     if (result.code === 'TIMEOUT' && socket.connected) result = await sendPacket(packet); // Same id: never apply twice.
     if (!result.ok) {
@@ -192,10 +218,7 @@ async function command(type, payload = {}, { quiet = false, restoring = false } 
       return result;
     }
     if (result.warning) toast(result.warning);
-    if (result.session) {
-      state.session = result.session;
-      storage.write('kh-session', result.session);
-    }
+    if (result.session) rememberSession(result.session);
     return result;
   } catch (error) {
     console.error('Command failed:', type, error.name);
@@ -272,6 +295,10 @@ avatars.forEach((avatar, i) => {
   };
   $('avatars').append(button);
 });
+const profile = storage.read('kh-profile', null, true);
+if (typeof profile?.nickname === 'string') $('nickname').value = profile.nickname.slice(0, 20);
+if (avatars.includes(profile?.avatar))
+  $('avatars').children[avatars.indexOf(profile.avatar)].click();
 function papers(target, count, total) {
   const shown = count === 0 ? 0 : Math.max(1, Math.round(Math.min(1, count / total) * 38));
   if (target.childElementCount === shown) return;
@@ -299,8 +326,16 @@ $('entry-form').onsubmit = async (event) => {
   $('entry-submit').disabled = true;
   $('entry-error').textContent = '';
   $('entry-submit').setAttribute('aria-busy', 'true');
+  storage.write('kh-profile', { nickname: payload.nickname, avatar: payload.avatar }, true);
+  // Reuse the ID after a lost reply: the server returns the same seat instead of a duplicate.
+  const key = JSON.stringify([state.mode, payload]);
+  const id = () => {
+    if (state.entry?.key !== key) state.entry = { key, id: requestId() };
+    return state.entry.id;
+  };
   try {
-    const result = await command(state.mode, payload, { quiet: true });
+    const result = await command(state.mode, payload, { quiet: true, id });
+    if (result && result.code !== 'TIMEOUT') state.entry = null;
     if (!result?.ok)
       $('entry-error').textContent =
         result?.error || 'Sunucuya bağlanılıyor. Biraz sonra tekrar dene.';
@@ -314,23 +349,33 @@ if (invited) {
   setMode('join');
   $('room-code').value = invited.slice(0, 6).toUpperCase();
 }
+function showAddress(code) {
+  history.replaceState(null, '', code ? `/?room=${code}` : '/');
+}
 function clearSession() {
   clearTimeout(draftTimer);
-  storage.remove('kh-session');
+  forgetSession(state.session || state.saved);
   if (state.draftKey) storage.remove(state.draftKey);
   state.session = null;
+  state.saved = null;
   state.room = null;
   state.draftKey = null;
   state.dirty = false;
   state.playSignature = '';
   $('restore-box').hidden = true;
+  releaseScreen();
+  if (!$('home-screen').hidden) return;
+  showAddress('');
   showScreen('home-screen');
 }
+let restoreTimer;
 async function restore() {
-  if (!state.session || state.restoring) return;
+  if (!state.session || state.restoring || state.replaced) return;
+  clearTimeout(restoreTimer);
   state.restoring = true;
   setConnection('Masadaki yerine geri bağlanılıyor…');
-  const result = await command('resume', state.session, { restoring: true, quiet: true });
+  const session = state.session;
+  const result = await command('resume', session, { restoring: true, quiet: true });
   state.restoring = false;
   if (!socket.connected) return;
   if (result?.ok) {
@@ -340,25 +385,26 @@ async function restore() {
     clearSession();
     setConnection('');
     toast(result.error);
+    if (result.code === 'SESSION_GONE') {
+      // The room is still open, so offer the way back in as a new player.
+      setMode('join');
+      $('room-code').value = session.roomCode;
+    }
   } else {
-    setConnection('Bağlantı kurulamadı.');
-    const retry = node('button', 'secondary', 'Tekrar bağlan');
-    retry.onclick = restore;
-    $('connection').append(retry);
-    $('restore-box').hidden = false;
-    if (socket.connected && result?.code === 'TIMEOUT')
-      setTimeout(() => {
-        if (state.session && !state.restoring && !state.replaced) restore();
-      }, 2000);
+    setConnection('Yerine dönülemedi, tekrar deniyoruz.', 'Şimdi dene', restore);
+    restoreTimer = setTimeout(restore, 2500);
   }
 }
-$('restore-box').hidden = !state.session;
-$('restore-button').onclick = restore;
+$('restore-button').onclick = () => {
+  state.session ||= state.saved;
+  if (socket.connected) restore();
+  else reconnect();
+};
 $('forget-button').onclick = async () => {
   if (
     await ask(
       'Oturum kaydı unutulsun mu?',
-      'Bu sekmedeki geri dönüş anahtarı silinir. Devam eden oyuna aynı oyuncu olarak dönemeyebilirsin.',
+      'Bu tarayıcıdaki geri dönüş anahtarı silinir. Devam eden oyuna aynı oyuncu olarak dönemezsin.',
       'Kaydı unut',
     )
   ) {
@@ -366,25 +412,139 @@ $('forget-button').onclick = async () => {
     setConnection('');
   }
 };
+
+// Tabs of one browser share the saved seat. Ask before taking it from a tab that is in use.
+const tabs = typeof BroadcastChannel === 'function' ? new BroadcastChannel('kh-tabs') : null;
+const seatMark = (session) => `${session.roomCode}:${session.token.slice(0, 12)}`;
+tabs?.addEventListener('message', ({ data }) => {
+  if (data?.ask && state.session && !state.replaced && data.ask === seatMark(state.session))
+    tabs.postMessage({ held: data.ask });
+});
+function heldByAnotherTab(session) {
+  if (!tabs) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const finish = (held) => {
+      clearTimeout(timer);
+      tabs.removeEventListener('message', listen);
+      resolve(held);
+    };
+    const listen = ({ data }) => {
+      if (data?.held === seatMark(session)) finish(true);
+    };
+    const timer = setTimeout(() => finish(false), 250);
+    tabs.addEventListener('message', listen);
+    tabs.postMessage({ ask: seatMark(session) });
+  });
+}
+async function findSeat() {
+  const own = storage.read('kh-session', null);
+  const last = storage.read('kh-last-session', null, true);
+  const saved = own || (last && Date.now() - last.savedAt < SEAT_MS ? last : null);
+  if (typeof saved?.token !== 'string' || typeof saved.roomCode !== 'string') return;
+  state.saved = { roomCode: saved.roomCode, token: saved.token };
+  $('restore-box').hidden = false;
+  const otherRoom = invited && invited.toUpperCase() !== saved.roomCode;
+  if (otherRoom || (!own && (await heldByAnotherTab(state.saved)))) return;
+  state.session = state.saved;
+}
+
+let lastAttempt = 0;
+/** Skip the back-off wait, and drop a connection that died while the phone slept. */
+function reconnect() {
+  if (state.replaced) return;
+  lastAttempt = Date.now();
+  socket.disconnect();
+  socket.connect();
+}
+let checking = false;
+async function wake() {
+  if (document.hidden || state.replaced || !lastAttempt) return;
+  keepScreenOn();
+  if (!socket.connected) {
+    if (Date.now() - lastAttempt > 1500) reconnect();
+    return;
+  }
+  if (checking) return;
+  checking = true;
+  const reply = await new Promise((resolve) =>
+    socket.timeout(2500).emit('sync', (error, response) => resolve(error ? null : response)),
+  );
+  checking = false;
+  if (document.hidden || state.replaced) return;
+  if (!reply) reconnect();
+  else if (state.session && !reply.member) restore();
+}
+
+// Phones lock themselves while everyone listens to the narrator; keep the display on in a room.
+let screenLock = null,
+  screenPending = false;
+async function keepScreenOn() {
+  if (!navigator.wakeLock || document.hidden || !state.room || screenLock || screenPending) return;
+  screenPending = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    lock.addEventListener('release', () => {
+      if (screenLock === lock) screenLock = null;
+    });
+    screenLock = lock;
+    if (!state.room || state.replaced) releaseScreen();
+  } catch {
+    /* Refused in low-power mode or before the first tap; the next tap tries again. */
+  } finally {
+    screenPending = false;
+  }
+}
+function releaseScreen() {
+  screenLock?.release().catch(() => {});
+  screenLock = null;
+}
+document.addEventListener('click', keepScreenOn);
+
 socket.on('connect', async () => {
   if (state.replaced) return;
+  state.resync = true;
   if (state.session) await restore();
   else setConnection('');
 });
-socket.on('disconnect', () => {
-  if (!state.replaced)
-    setConnection('Bağlantı kesildi. Yeniden bağlanıyoruz; yazdıkların bu sekmede duruyor.');
-});
-socket.on('connect_error', () => {
+let retryTimer;
+function retryLater() {
+  // Socket.IO stops by itself when the server closes or refuses the connection.
+  clearTimeout(retryTimer);
+  if (!socket.active)
+    retryTimer = setTimeout(() => {
+      if (!socket.connected) reconnect();
+    }, 3000);
+}
+socket.on('disconnect', (reason) => {
+  if (state.replaced) return;
   setConnection(
-    'Sunucuya ulaşılamıyor. İnternet bağlantını kontrol et; otomatik tekrar deniyoruz.',
+    'Bağlantı kesildi. Yerin duruyor, yeniden bağlanıyoruz…',
+    'Şimdi bağlan',
+    reconnect,
   );
+  if (reason === 'io server disconnect') retryLater();
+});
+socket.on('connect_error', (error) => {
+  if (state.replaced) return;
+  setConnection(
+    socket.active
+      ? 'Sunucuya ulaşılamıyor. İnternet bağlantını kontrol et; otomatik tekrar deniyoruz.'
+      : `${error.message} Otomatik tekrar deniyoruz.`,
+    'Şimdi dene',
+    reconnect,
+  );
+  retryLater();
 });
 socket.on('session-replaced', () => {
+  // Keep the seat: this tab can take it back without a reload.
   state.replaced = true;
+  clearTimeout(draftTimer);
   socket.disconnect();
-  clearSession();
-  setConnection('Bu oturum başka bir bağlantıda açıldı. Burada devam etmek için sayfayı yenile.');
+  releaseScreen();
+  setConnection('Oyunun başka bir sekmede veya cihazda açıldı.', 'Burada devam et', () => {
+    state.replaced = false;
+    reconnect();
+  });
 });
 socket.on('room-left', ({ kicked, expired }) => {
   clearSession();
@@ -398,8 +558,14 @@ socket.on('room-left', ({ kicked, expired }) => {
 });
 socket.on('room-state', (room) => {
   const old = state.room;
-  if (old?.code === room.code && room.version < old.version) return;
+  // After a server restart the version may be lower; trust the first state of a connection.
+  if (!state.resync && old?.code === room.code && room.version < old.version) return;
+  state.resync = false;
   state.room = room;
+  if (old?.code !== room.code) {
+    showAddress(room.code);
+    keepScreenOn();
+  }
   if (old?.game && room.game) {
     if (room.game.scores.red + room.game.scores.blue > old.game.scores.red + old.game.scores.blue)
       sound();
@@ -436,7 +602,7 @@ function renderPlayers(target, players, room, game = false) {
     detail.append(node('span', 'player-name', `${p.nickname}${p.id === room.me ? ' (sen)' : ''}`));
     const labels = [];
     if (p.id === room.adminId) labels.push('Yönetici');
-    if (!p.connected) labels.push('Geri bağlanıyor');
+    if (!p.connected) labels.push('Çevrimdışı, yeri duruyor');
     else if (game)
       labels.push(
         `${p.team === 'red' ? 'Kırmızı' : 'Mavi'}${p.id === room.game.describerId ? ' · Anlatıcı' : ''}`,
@@ -544,18 +710,26 @@ function renderLobby(room, previous) {
   document.querySelectorAll('#lobby-screen .admin-control').forEach((el) => {
     el.hidden = !admin;
   });
-  const enough = ['red', 'blue'].every(
-    (team) => room.players.filter((p) => p.team === team && p.connected).length >= 2,
-  );
-  const pending = room.players.filter((p) => !p.submitted || !p.connected);
-  $('start-game').disabled = !enough || pending.length > 0;
+  const teams = ['red', 'blue'].map((team) => room.players.filter((p) => p.team === team));
+  const enough = teams.every((players) => players.length >= 2);
+  const reachable = teams.every((players) => players.some((p) => p.connected));
+  const pending = room.players.filter((p) => !p.submitted);
+  const names = pending.slice(0, 3).map((p) => p.nickname);
+  if (pending.length > names.length) names.push(`${pending.length - names.length} kişi daha`);
+  $('start-game').disabled = !enough || !reachable || pending.length > 0;
   $('start-reason').textContent = !enough
-    ? 'Başlamak için her takımda en az iki bağlı kişi olmalı.'
+    ? 'Başlamak için her takımda en az iki kişi olmalı.'
     : pending.length
-      ? `${pending.length} kişinin bağlantısı veya kelime onayı bekleniyor.`
-      : admin
-        ? 'Herkes hazır. Fanusu karıştırma zamanı!'
-        : 'Herkes hazır. Yönetici oyunu başlatacak.';
+      ? `Kelime onayı bekleniyor: ${names.join(', ')}.${
+          admin && pending.some((p) => !p.connected)
+            ? ' Çevrimdışı olan dönmeyecekse listeden çıkarabilirsin.'
+            : ''
+        }`
+      : !reachable
+        ? 'Başlamak için her takımdan en az bir kişi bağlı olmalı.'
+        : admin
+          ? 'Herkes hazır. Fanusu karıştırma zamanı!'
+          : 'Herkes hazır. Yönetici oyunu başlatacak.';
   if (!pending.length) $('pool-remaining').textContent = 'Bütün kâğıtlar hazır!';
   const key = `kh-draft:${room.code}:${room.me}:${room.wordsVersion}`;
   if (state.draftKey !== key) {
@@ -686,14 +860,11 @@ $('setting-words').onchange = async () => {
     $('setting-words').value = room.settings.wordsPerPlayer;
     return;
   }
-  await command('settings', { wordsPerPlayer: value, version: state.room.version });
+  await command('settings', { wordsPerPlayer: value });
 };
 for (const id of ['setting-duration', 'game-duration'])
   $(id).onchange = async () => {
-    const result = await command('settings', {
-      turnDuration: Number($(id).value),
-      version: state.room.version,
-    });
+    const result = await command('settings', { turnDuration: Number($(id).value) });
     if (result?.ok && state.room.status !== 'lobby') toast('Süre sonraki yeni turda uygulanacak.');
   };
 $('copy-invite').onclick = async () => {
@@ -709,7 +880,7 @@ async function leave() {
   if (
     await ask(
       'Masadan ayrılmak istiyor musun?',
-      'Bu oyuncu kaydı silinecek. Oyun başladıysa sonraki oyuna kadar yeniden katılamazsın.',
+      'Yerin silinir. Yeniden katılırsan yeni oyuncu olarak başlarsın. Kısa bir ara için ayrılmana gerek yok; ekranı kapatsan da yerin durur.',
       'Odadan ayrıl',
     )
   ) {
@@ -740,6 +911,14 @@ function message(character, title, description) {
     node('p', '', description),
   );
   return box;
+}
+function skipButton(g) {
+  return actionButton(
+    'Sırayı takım arkadaşına ver',
+    'skip-describer',
+    { turnId: g.turnId },
+    'secondary wide',
+  );
 }
 function renderGame(room) {
   const g = room.game,
@@ -812,6 +991,8 @@ function renderGame(room) {
     g.phaseScores,
     g.invalid,
     g.canChallenge,
+    g.canResume,
+    g.canSkip,
     g.reviewMs > 0,
     room.players.map((p) => [p.id, p.connected]),
     room.notice,
@@ -838,6 +1019,7 @@ function renderGame(room) {
       box.append(
         actionButton('Hazırım, kelimeyi çek', 'start-turn', { turnId: g.turnId }, 'primary wide'),
       );
+    else if (g.canSkip) box.append(skipButton(g));
     target.append(box);
   } else if (room.status === 'playing') {
     const card = node('div', `word-card${g.word ? '' : ' hidden-card'}`);
@@ -887,22 +1069,20 @@ function renderGame(room) {
     );
   } else if (room.status === 'paused') {
     const box = message('⏸', 'Masa seni bekler.', room.notice);
-    if (admin) {
-      const enough = ['red', 'blue'].every(
-        (team) => room.players.filter((p) => p.team === team && p.connected).length >= 2,
+    if (g.canResume)
+      box.append(actionButton('Kaldığımız yerden devam', 'resume-game', {}, 'primary wide'));
+    if (g.canSkip) box.append(skipButton(g));
+    if (admin && !g.canResume)
+      box.append(
+        node(
+          'p',
+          'small',
+          g.canSkip
+            ? 'Anlatıcı dönünce devam edebilirsiniz. Beklemek istemezsen sırayı takım arkadaşına ver; kalan süre korunur.'
+            : 'Eksik oyuncu dönünce devam edebilirsiniz. Oda koduyla yeni biri de katılabilir.',
+        ),
       );
-      const resume = actionButton('Kaldığımız yerden devam', 'resume-game', {}, 'primary wide');
-      resume.disabled = !enough || !narrator?.connected;
-      box.append(resume);
-      if (resume.disabled)
-        box.append(
-          node(
-            'p',
-            'small',
-            'Eksik oyuncuyu bekle. Geri dönemiyorsa listeden çıkarabilir veya lobiye dönebilirsin.',
-          ),
-        );
-    } else box.append(node('p', 'small', 'Yönetici oyunu devam ettirecek.'));
+    if (!admin && !g.canResume) box.append(node('p', 'small', 'Yönetici oyunu devam ettirecek.'));
     target.append(box);
   } else if (room.status === 'countdown') {
     const box = message('owl', 'Hazır mısınız?', 'Kalan süreyle devam ediyoruz.');
@@ -1056,8 +1236,17 @@ $('sound-button').onclick = () => {
   if (state.sound) sound();
 };
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && !socket.connected && !state.replaced) socket.connect();
+  if (!document.hidden) wake();
+  else if (state.dirty) {
+    // The page may be frozen before the auto-save timer fires.
+    clearTimeout(draftTimer);
+    saveWords(false);
+  }
 });
+window.addEventListener('pageshow', (event) => {
+  if (event.persisted) wake();
+});
+window.addEventListener('online', wake);
 window.addEventListener('beforeunload', (event) => {
   if (state.dirty) {
     event.preventDefault();
@@ -1065,4 +1254,7 @@ window.addEventListener('beforeunload', (event) => {
   }
 });
 setConnection('Oyun masasına bağlanılıyor…');
-socket.connect();
+findSeat().finally(() => {
+  lastAttempt = Date.now();
+  socket.connect();
+});

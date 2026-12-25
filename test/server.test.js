@@ -208,3 +208,35 @@ test('disk failure returns session and one applied ack, reports unhealthy and bl
   assert.equal(h.store.rooms.size, 1);
   assert.equal((await h.command(c, 'switch-team')).code, 'UNAVAILABLE');
 });
+
+test('a retried join whose reply was lost returns the same seat, also on a new connection', async (t) => {
+  const h = await harness(t);
+  const host = await h.connect();
+  const { session } = await h.command(host, 'create', { nickname: 'Yönetici' });
+  const payload = { nickname: 'Kopuk', roomCode: session.roomCode, team: 'blue' };
+  const requestId = randomUUID();
+  const first = await h.connect();
+  const lost = await h.command(first, 'join', payload, requestId);
+  first.disconnect();
+  const second = await h.connect();
+  const retried = await h.command(second, 'join', payload, requestId);
+  assert.deepEqual(retried.session, lost.session);
+  assert.equal(h.store.rooms.get(session.roomCode).players.length, 2);
+  // Resuming twice on one connection must not lock the player out.
+  assert.equal((await h.command(second, 'resume', retried.session)).ok, true);
+  assert.equal((await h.command(second, 'switch-team')).ok, true);
+});
+test('sync reports membership and refreshes the table of a waking phone', async (t) => {
+  const h = await harness(t);
+  const c = await h.connect();
+  const sync = () => c.timeout(1000).emitWithAck('sync');
+  assert.deepEqual(await sync(), { member: false });
+  assert.equal(c.state, undefined);
+  await h.command(c, 'create', { nickname: 'Uyanan' });
+  await waitFor(() => c.state);
+  c.state = null;
+  assert.deepEqual(await sync(), { member: true });
+  await waitFor(() => c.state);
+  c.emit('sync'); // A missing callback must not crash the server.
+  assert.equal((await fetch(`${h.url}/healthz`)).status, 200);
+});

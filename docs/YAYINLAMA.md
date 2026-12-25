@@ -32,8 +32,8 @@ Bir ters vekil varsa `TRUST_PROXY_HOPS=1`; doğrudan erişimde `0`. Bu ayar yaln
 - Oyunculara haber verip güncellemeyi oyun aralarında yapın. SIGTERM aktif oyunu durdurup diske yazar; ani kesintide en son saniyelik kayıt geri yüklenir.
 - `/healthz` kayıt hizmeti çalışmıyorsa 503 döner; oyunlar durur. Disk doluluğunu ve dosya izinlerini düzeltin, sonra yönetici devam ettirsin.
 - `state/` dizininin özel yedeğini alın; oyuncu kelimelerini ve oturum anahtarlarının özetlerini içerir. Anahtarların kendisi diske kaydedilmez.
-- Kullanılmayan odalar son işlemden altı saat sonra kapanır. Bağlantısı kesilen oyuncu iki dakika sonra çıkarılır. Bütün oyuncular ayrılınca oda silinir.
-- Bu sürümde hesap/parola, merkezi skor tablosu, izleyici modu, oyun ortasında yeni katılım veya çok sunuculu ölçekleme yoktur.
+- Kullanılmayan odalar son işlemden altı saat sonra kapanır. Oyun sırasında bağlantısı kesilen oyuncu çıkarılmaz; lobide kelime yazmamış oyuncu 10 dakika sonra düşer. Kimsenin bağlı olmadığı oda iki saat sonra, bütün oyuncular bilerek ayrılınca hemen silinir.
+- Bu sürümde hesap/parola, merkezi skor tablosu, izleyici modu veya çok sunuculu ölçekleme yoktur.
 - Beklenmedik sunucu hataları loglanır; komut içeriği, kelimeler ve oturum anahtarları loglanmaz.
 - Gerçek dağıtım sağlayıcısında TLS, proxy ve disk smoke testi ayrıca yapılmalıdır; yerel tarayıcı testi bunları doğrulamaz.
 
@@ -67,7 +67,16 @@ sudo systemctl restart kelime-havuzu
 curl -f https://kelimehavuzu.pqcrypt.xyz/healthz
 ```
 
-Güncellemede yeni commit ayrı sürüm dizinine açılır ve `npm ci --omit=dev --ignore-scripts` çalıştırılır. `current` bağlantısı atomik olarak yeni sürüme çevrilir, servis yeniden başlatılır ve sağlık kontrolü yapılır. Sorun varsa önceki sürüme geri dönülür; kalıcı kayıt dizinine dokunulmaz. Yedekleri web kökü dışında, yalnızca yönetici erişebilecek izinlerle tutun.
+Güncellemede yeni commit ayrı sürüm dizinine açılır ve `npm ci --omit=dev --ignore-scripts` çalıştırılır. `current` bağlantısı atomik olarak yeni sürüme çevrilir, servis yeniden başlatılır ve sağlık kontrolü yapılır. Bu adımları `ops/deploy.sh` yapar; sağlık kontrolü geçmezse önceki sürüme kendiliğinden döner. Kalıcı kayıt dizinine dokunulmaz. Yedekleri web kökü dışında, yalnızca yönetici erişebilecek izinlerle tutun.
+
+Yayın komutları (commit edilmiş sürümden):
+
+```sh
+V=$(git rev-parse --short HEAD)
+git archive --format=tar.gz -o "/tmp/kelime-havuzu-$V.tar.gz" HEAD
+scp "/tmp/kelime-havuzu-$V.tar.gz" ops/deploy.sh SUNUCU:kelime-deploy/
+ssh -t SUNUCU "sudo bash kelime-deploy/deploy.sh $V"
+```
 
 ### Doğrulanan canlı kurulum — 11 Ekim 2026
 

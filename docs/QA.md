@@ -5,7 +5,7 @@
 - Node test runner: 4, 5, 6, 7, 8, 9, 32 oyuncuyla dört faz ve puan korunumu; tekrar kelimeler; sıra rotasyonu; aynı anda süre bitimi/doğru; faza kalan süre taşıma.
 - Taslak gizliliği, kelime adedi revizyonu, bağlı/hazır ön koşulları, geçersiz paketler, Türkçe takma ad eşlemesi, oda kapasitesi.
 - Rakip kelime görünürlüğü, tahminci gizliliği (yönetici olsa bile), itiraz/puan iptali, tekrarlı itiraz, son kelime ve ayrılma çakışmaları.
-- Oyuncu/yönetici kopması, süre dondurma, 2 dakikalık rezervasyon, oyuncu çıkarma, countdown iptali, kalıcı kayıt ve anahtarla geri dönüş.
+- Oyuncu/yönetici kopması, süre dondurma, oyun içinde süresiz yer koruma, geçici yönetici, sıra devri, geç katılım, oyuncu çıkarma, countdown iptali, kalıcı kayıt ve anahtarla geri dönüş.
 - Gerçek Socket.IO bağlantıları: ack tekrarları, oturum devri, takma adla kimlik taklidini reddetme, hatalı girişte sunucunun ayakta kalması, farklı Origin reddi.
 - Karma eylem dizileri: her aşamada doğru + ihlal + havuz = toplam kelime; toplam puan = aşama puanları; zaman negatif değil; mevcut kart havuzda bulunur.
 - Chromium masaüstü, Chromium telefon görünümü, WebKit iPhone görünümü: giriş, tema, kurallar, taslak/reload, 5 oyuncu, rol gizliliği, itiraz, bağlantı dönüşü, süre değişimi, lobiye dönüş, 4 faz/80 puan.
@@ -14,6 +14,12 @@
 ## Sınırlar
 
 Emüle edilmiş mobil tarayıcılar fiziksel telefon testinin yerini tam olarak tutmaz. Canlı sağlayıcıda HTTPS/WebSocket/proxy/disk kontrolü gereklidir. Her olası hatanın yokluğu garanti edilemez; kapsamlı regresyon testleri bilinen hata yollarını korur.
+
+## Kopma ve ekran kapanması (25 Aralık 2026)
+
+- `npm test`: 51 test. Bunlardan biri 40 farklı rastgele kopma/dönüş/sıra devri/geç katılım dizisinden sonra oyunun her zaman bitirilebildiğini doğrular.
+- `npm run test:e2e`: 33/33 (masaüstü Chromium, mobil Chromium, mobil WebKit). Yeni `reconnect.spec.js`: sekmeyi kapatıp dönme, iki sekme arasında geçiş, başka odanın daveti, anlatıcı ve tahmincinin sekmeyi kapatması, sıra devri, geç katılım, sessizce ölen bağlantı, ekran kilidi, sunucu yeniden başlatma.
+- Ekranı açık tutma testte taklit API ile doğrulanır; fiziksel telefonda denenmedi. iOS 16.4 öncesi Safari ve düz HTTP adresinde bu özellik yoktur, yer koruma yine çalışır.
 
 ## Son çalıştırma (11 Ekim 2026)
 

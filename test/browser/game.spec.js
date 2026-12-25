@@ -161,13 +161,10 @@ test('five people: role privacy, challenge, countdown, reconnect and reset throu
     await pages[0].getByRole('button', { name: 'Kaldığımız yerden devam' }).click();
     await expect(pages[narrator].getByRole('button', { name: '✓ Bildiler!' })).toBeVisible();
     await pages[narrator].reload();
-    await expect(pages[narrator].getByText('Masa seni bekler.')).toBeVisible();
-    let host;
-    for (const p of pages)
-      if (await p.getByRole('button', { name: 'Kaldığımız yerden devam' }).isVisible()) host = p;
-    expect(host).toBeDefined();
-    await host.getByRole('button', { name: 'Kaldığımız yerden devam' }).click();
+    // A quick return resumes after the countdown without anybody pressing a button.
     await expect(pages[narrator].getByRole('button', { name: '✓ Bildiler!' })).toBeVisible();
+    const host = pages[0];
+    await expect(host.locator('#pause-game')).toBeVisible();
     await host.locator('#game-duration').selectOption('90');
     await expect(host.locator('#game-duration')).toHaveValue('90');
     await host.locator('#reset-game').click();
